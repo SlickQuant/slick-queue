@@ -8,15 +8,17 @@
 [![GitHub release](https://img.shields.io/github/v/release/SlickQuant/slick-queue)](https://github.com/SlickQuant/slick-queue/releases)
 
 SlickQueue is a header-only C++ library that provides a lock-free,
-multi-producer multi-consumer (MPMC) queue built on a ring buffer. It is
+multi-producer multi-consumer (MPMC) queue built on a ring buffer, plus a
+lossless single-producer single-consumer (SPSC) queue. Both are
 designed for high throughput concurrent messaging and can optionally operate
 over shared memory for inter-process communication.
 
 ## Features
 
 - **Lock-free operations** for multiple producers and consumers
+- **Two queue types**: `slick::queue` never blocks the producer but may overwrite unread items. `slick::spsc_queue` never overwrites and tells the producer when the ring is full instead. See [below](#single-producer-single-consumer-queue)
 - **Header-only implementation** - just include and go
-- **Zero dynamic allocation** on the hot path for predictable performance
+- **No allocation on the hot path**: a local queue allocates its buffers once in the constructor, and a shm queue maps its segment
 - **Shared memory support** for inter-process communication, backed by [slick-shm](https://github.com/SlickQuant/slick-shm)
 - **Cross-platform** - supports Windows, Linux, and macOS
 - **Modern C++20** implementation
@@ -27,7 +29,7 @@ over shared memory for inter-process communication.
 - CMake 3.10+ (for building tests)
 - [slick-shm](https://github.com/SlickQuant/slick-shm) v0.1.5+ - header-only shared memory library used by `slick/queue.hpp`
 
-`slick/queue.hpp` includes `<slick/shm/shared_memory.hpp>`, so slick-shm must be available on the
+`slick/queue.hpp` and `slick/spsc_queue.hpp` include `<slick/shm/shared_memory.hpp>`, so slick-shm must be available on the
 include path even when the queue is used purely in-process. The vcpkg port and the CMake build both
 resolve this dependency for you; only a manual copy-the-headers installation requires action.
 
@@ -87,7 +89,7 @@ set(BUILD_SLICK_QUEUE_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     slick-queue
     GIT_REPOSITORY https://github.com/SlickQuant/slick-queue.git
-    GIT_TAG v2.3.0  # See https://github.com/SlickQuant/slick-queue/releases for latest version
+    GIT_TAG v2.4.0  # See https://github.com/SlickQuant/slick-queue/releases for latest version
 )
 FetchContent_MakeAvailable(slick-queue)
 
@@ -276,6 +278,46 @@ typical message size, not your largest. Both values must be powers of two, with
 `items_per_slot <= size`.
 
 As always, `publish()` should be given the same `n` as the matching `reserve()`.
+
+### Single-Producer Single-Consumer Queue
+
+`slick::spsc_queue<T>` in `slick/spsc_queue.hpp` is for exactly one producer and one consumer.
+Unlike `slick::queue` it is lossless: it never overwrites an unread item, and `try_reserve()`
+tells the producer when the ring is full. It has no per-item control slot and no CAS or `fetch_add`.
+
+```cpp
+#include "slick/spsc_queue.hpp"
+
+slick::spsc_queue<int> q(1024);   // or q(1024, "my_shm") to create, q("my_shm") to attach
+
+// Producer
+auto i = q.try_reserve();         // invalid_index when full; reserve() spins instead
+if (i != q.invalid_index) {
+    *q[i] = 42;
+    q.publish(i);
+}
+
+// Consumer
+if (int* v = q.read()) { /* next item, valid until the next read()/read_last()/release() */ }
+if (int* v = q.read_last()) { /* newest item; every older unread one is dropped */ }
+```
+
+- `reserve(n)` reserves `n` separate items. Write item `k` through `q[i + k]`, because a batch may wrap around the end of the ring. Publish in reservation order. Publishing a later batch first also exposes the earlier one, and publishing the earlier one afterwards is a no-op.
+- A pointer from `read()` or `read_last()` stays valid until the consumer's next `read()`, `read_last()` or `release()`. That call hands the slot back to the producer. The held item counts against the `size()` capacity, so with `size() == 1` the producer waits for that call after every item.
+- `read_last()` loads the producer's tail and moves the read cursor there. Its cost doesn't grow with the backlog, and the producer does no extra work for it. It returns `nullptr` if nothing was published since the last read. `read_last(dropped)` also sets `dropped` to the number of unread items it skipped (0 on `nullptr`).
+- In shared memory both cursors live in the segment. A consumer that reattaches resumes where the previous one stopped, and gets the item that one was holding again. Call `release()` before detaching to avoid that.
+- The second template parameter takes a `slick::spsc_queue_traits`. Its one knob is `enable_cpu_relax` (default `true`), which pauses between attempts while `reserve()` waits for room.
+
+Shared-memory layout (128-byte line spacing on every platform):
+
+| Offset | Field |
+| --- | --- |
+| 8, 12 | `size`, `sizeof(T)` (uint32) |
+| 24 | marker `'SLS0'` (uint32), same offset as `slick::queue`'s `'SLQx'`, so each type rejects the other's segment at attach time |
+| 48 | init state (uint32), same protocol as `slick::queue` |
+| 128 | tail (uint64), written by the producer |
+| 256 | head (uint64), written by the consumer |
+| 384 | `T[size]`, so `alignof(T)` must be at most 128 (checked at compile time) |
 
 ## API Overview
 

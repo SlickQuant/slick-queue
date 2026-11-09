@@ -7,23 +7,10 @@
 #include <memory>
 #include <vector>
 
+#include "shm_fixture.hpp"
 #include "test_traits.h"
 
 namespace {
-/// Returns the message of the std::runtime_error `attach` is expected to throw, so a
-/// rejection test can pin *why* the attach failed - every other attach-time check
-/// (readiness, size, element size) throws the same type.
-template <typename Fn>
-std::string attach_failure_message(Fn&& attach) {
-  try {
-    attach();
-  } catch (const std::runtime_error& e) {
-    return e.what();
-  }
-  ADD_FAILURE() << "expected attaching to throw";
-  return {};
-}
-
 /// The feature nibble is the whole point of the check, so match on it rather than on the
 /// sentence around it.
 void expect_read_last_mismatch(const std::string& message, bool segment_tracks) {
@@ -33,33 +20,6 @@ void expect_read_last_mismatch(const std::string& message, bool segment_tracks) 
   EXPECT_NE(message.find(expected), std::string::npos) << "actual: " << message;
 }
 }  // namespace
-
-/// A queue never unlinks its segment, so on POSIX every name a test uses would outlive the
-/// test and hand the next run a stale segment. shm() unlinks a name the first time a test
-/// uses it, clearing whatever a crashed run left behind, and TearDown() unlinks it again
-/// once the test's queues are gone.
-class ShmTests : public ::testing::Test {
-protected:
-  const char* shm(const char* name) {
-    for (const auto& used : names_) {
-      if (used == name) {
-        return name;
-      }
-    }
-    slick::shm::shared_memory::remove(name);
-    names_.emplace_back(name);
-    return name;
-  }
-
-  void TearDown() override {
-    for (const auto& name : names_) {
-      slick::shm::shared_memory::remove(name.c_str());
-    }
-  }
-
-private:
-  std::vector<std::string> names_;
-};
 
 TEST_F(ShmTests, ReadEmptyQueue) {
   slick::queue<int> queue(2, shm("sq_read_empty"));
@@ -481,24 +441,6 @@ TEST_F(ShmTests, ItemsPerSlotMismatchThrows) {
       [&] { (void)slick::queue<char>(256, shm("sq_items_per_slot_mismatch")); });
   EXPECT_NE(message.find("items_per_slot mismatch"), std::string::npos) << "actual: " << message;
 }
-
-namespace {
-constexpr uint32_t kMarkerOffset = 24;
-
-uint32_t raw_marker(const char* name) {
-  slick::shm::shared_memory raw(name, slick::shm::open_existing,
-                                slick::shm::access_mode::read_write);
-  uint32_t marker = 0;
-  std::memcpy(&marker, static_cast<uint8_t*>(raw.data()) + kMarkerOffset, sizeof(marker));
-  return marker;
-}
-
-void set_raw_marker(const char* name, uint32_t marker) {
-  slick::shm::shared_memory raw(name, slick::shm::open_existing,
-                                slick::shm::access_mode::read_write);
-  std::memcpy(static_cast<uint8_t*>(raw.data()) + kMarkerOffset, &marker, sizeof(marker));
-}
-}  // namespace
 
 TEST_F(ShmTests, ItemsPerSlotSetsMarkerBit) {
   // Bit 1 is what turns away a peer built before items_per_slot existed: such a peer

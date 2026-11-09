@@ -35,4 +35,5 @@
 .vscode
 cmake-build-*
 build
+build-*
 out

@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.10)
 
 project(slick-queue
-        VERSION 2.3.0
-        DESCRIPTION "A C++ Lock-Free MPMC queue"
+        VERSION 2.4.0
+        DESCRIPTION "C++ lock-free MPMC and SPSC queues"
         LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)

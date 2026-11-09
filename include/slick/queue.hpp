@@ -11,25 +11,7 @@
 
 #pragma once
 
-// Prevent Windows min/max macros from conflicting with std::numeric_limits
-// This must be defined BEFORE any Windows headers (including those from slick-shm)
-#if defined(_MSC_VER) || defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#endif
-
-#include <slick/shm/shared_memory.hpp>
-
-// Undef Windows min/max macros that slick-shm may have pulled in
-#if defined(_WIN32) || defined(_MSC_VER)
-#ifdef max
-#undef max
-#endif
-#ifdef min
-#undef min
-#endif
-#endif
+#include "detail/queue_common.hpp"
 
 #include <cstdint>
 #include <cstddef>
@@ -37,16 +19,10 @@
 #include <stdexcept>
 #include <string>
 #include <cassert>
-#include <thread>
-#include <chrono>
 #include <limits>
 #include <new>
 #include <type_traits>
 #include <concepts>
-
-#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
-#include <immintrin.h>
-#endif
 
 // The SLICK_QUEUE_ENABLE_* macros were replaced by the Traits template parameter
 // (see slick::queue_traits). A macro cannot express per-instantiation configuration,
@@ -147,24 +123,6 @@ concept queue_traits_type = requires {
 };
 
 namespace detail {
-
-// Deliberately not std::hardware_destructive_interference_size. Its value tracks -mtune
-// and -mcpu, so two translation units built with different flags would disagree about
-// alignof(SlickQueue<T>) and its member offsets - an ODR violation in a header-only
-// library, where every consumer compiles this fresh with whatever flags it uses. That is
-// exactly what GCC's -Winterference-size reports, and its advice is to define the
-// constant yourself; a warning raised in a header is also the consumer's problem, not
-// only ours, so suppressing it rather than fixing it would push it downstream into
-// builds that may use -Werror.
-//
-// This is a local-padding constant, not part of the shared-memory contract: HEADER_SIZE
-// and sizeof(slot) fix that layout independently, so the value may differ per platform
-// without breaking a segment shared between them.
-#if defined(__APPLE__) && defined(__aarch64__)
-inline constexpr std::size_t cacheline_size = 128;  // Apple silicon reports 128
-#else
-inline constexpr std::size_t cacheline_size = 64;
-#endif
 
 // if constexpr cannot elide a member declaration, so the two optional counters live in
 // these storage helpers, held as SLICK_QUEUE_NO_UNIQUE_ADDRESS members declared in the
@@ -321,12 +279,12 @@ class SlickQueue {
     //
     static constexpr uint32_t HEADER_SIZE = 64;
     static constexpr uint32_t LAST_PUBLISHED_OFFSET = 16;
-    static constexpr uint32_t HEADER_MAGIC_OFFSET = 24;
+    static constexpr uint32_t HEADER_MAGIC_OFFSET = detail::header_magic_offset;
     // Segments created before the field existed left it zeroed, which reads as 1 - exactly
     // the layout they have. A value other than 1 is also flagged in the marker (bit 1), so
     // a peer too old to know this field is turned away instead of misreading the layout.
     static constexpr uint32_t ITEMS_PER_SLOT_OFFSET = 28;
-    static constexpr uint32_t INIT_STATE_OFFSET = 48;  // Offset in header for atomic init state
+    static constexpr uint32_t INIT_STATE_OFFSET = detail::init_state_offset;
     // Layout marker: the bytes 'SLQ' followed by an ASCII digit whose low nibble carries
     // the features the creator was built with. Only options that change the shared header
     // protocol get a bit; the purely local ones (reset check, loss detection, cpu relax)
@@ -345,7 +303,8 @@ class SlickQueue {
     // makes exactly the segments they would misread fail loudly, while a default segment
     // still carries 'SLQ1'/'SLQ0' and stays open to them.
     static constexpr uint32_t HEADER_MAGIC = 0x534C5131;               // 'SLQ1'
-    static constexpr uint32_t HEADER_MAGIC_FEATURE_MASK = 0x0000000Fu; // feature nibble
+    static constexpr uint32_t HEADER_MAGIC_FEATURE_MASK = detail::magic_feature_mask;
+    static_assert((HEADER_MAGIC & ~HEADER_MAGIC_FEATURE_MASK) == detail::queue_magic_prefix);
     static constexpr uint32_t HEADER_MAGIC_READ_LAST = 0x1u;           // feature bit 0
     static constexpr uint32_t HEADER_MAGIC_ITEMS_PER_SLOT = 0x2u;      // feature bit 1
     static constexpr uint32_t HEADER_MAGIC_KNOWN_FEATURES =
@@ -354,13 +313,13 @@ class SlickQueue {
     // items_per_slot bit, which is only known at run time.
     static constexpr uint32_t HEADER_MAGIC_EXPECTED =
         Traits::enable_read_last ? HEADER_MAGIC : (HEADER_MAGIC & ~HEADER_MAGIC_READ_LAST);
-    static constexpr uint32_t INIT_STATE_UNINITIALIZED = 0;
+    static constexpr uint32_t INIT_STATE_UNINITIALIZED = detail::init_state_uninitialized;
     static constexpr uint32_t INIT_STATE_LEGACY = 1;
-    static constexpr uint32_t INIT_STATE_INITIALIZING = 2;
-    static constexpr uint32_t INIT_STATE_READY = 3;
+    static constexpr uint32_t INIT_STATE_INITIALIZING = detail::init_state_initializing;
+    static constexpr uint32_t INIT_STATE_READY = detail::init_state_ready;
 
     static constexpr bool is_power_of_two(uint32_t value) noexcept {
-        return value != 0 && ((value & (value - 1)) == 0);
+        return detail::is_power_of_two(value);
     }
 
     static constexpr uint32_t log2_pow2(uint32_t value) noexcept {
@@ -943,56 +902,29 @@ private:
 
     static inline void cpu_relax() noexcept {
         if constexpr (Traits::enable_cpu_relax) {
-#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
-            _mm_pause();
-#elif defined(__i386__) || defined(__x86_64__)
-            __builtin_ia32_pause();
-#elif defined(__aarch64__) || defined(__arm__)
-            __asm__ __volatile__("yield" ::: "memory");
-#else
-            std::this_thread::yield();
-#endif
+            detail::cpu_pause();
         }
     }
 
     bool wait_for_shared_memory_ready(uint8_t* base, std::atomic<uint32_t>* init_state) const noexcept {
-        constexpr int kMaxWaitMs = 2000;
-        constexpr int kLegacyGraceMs = 5;
-
-        for (int i = 0; i < kMaxWaitMs; ++i) {
-            uint32_t state = init_state->load(std::memory_order_acquire);
-            if (state == INIT_STATE_READY) {
-                return true;
-            }
-
+        static constexpr int kLegacyGraceMs = 5;
+        return detail::wait_for_ready(*init_state, [base](uint32_t state, int elapsed_ms) noexcept {
             // A pre-v1.4.0 segment left its creator flag here rather than an init state.
             // Such a segment carries no layout marker and validate_header_magic() will
             // reject it; recognising it is what turns a 2s timeout into that precise
             // error, so the grace path stays even though the layout is unsupported.
-            if (state == INIT_STATE_LEGACY && i >= kLegacyGraceMs) {
-                uint32_t size = *reinterpret_cast<uint32_t*>(
-                    base + sizeof(std::atomic<reserved_info>));
-                uint32_t element_size = *reinterpret_cast<uint32_t*>(
-                    base + sizeof(std::atomic<reserved_info>) + sizeof(uint32_t));
-                if (size != 0 && element_size != 0) {
-                    return true;
-                }
+            if (state != INIT_STATE_LEGACY || elapsed_ms < kLegacyGraceMs) {
+                return false;
             }
-
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-
-        return false;
+            uint32_t size = *reinterpret_cast<uint32_t*>(
+                base + sizeof(std::atomic<reserved_info>));
+            uint32_t element_size = *reinterpret_cast<uint32_t*>(
+                base + sizeof(std::atomic<reserved_info>) + sizeof(uint32_t));
+            return size != 0 && element_size != 0;
+        });
     }
 
-    static std::string to_hex(uint32_t value) {
-        static constexpr char digits[] = "0123456789ABCDEF";
-        std::string out("0x00000000");
-        for (int i = 0; i < 8; ++i) {
-            out[9 - i] = digits[(value >> (i * 4)) & 0xF];
-        }
-        return out;
-    }
+    static std::string to_hex(uint32_t value) { return detail::to_hex(value); }
 
     /// The marker this queue writes as a creator: the Traits part plus the items_per_slot bit.
     uint32_t header_magic_expected() const noexcept {
@@ -1017,6 +949,10 @@ private:
         uint32_t magic = reinterpret_cast<const std::atomic<uint32_t>*>(
             base + HEADER_MAGIC_OFFSET)->load(std::memory_order_acquire);
 
+        if ((magic & ~HEADER_MAGIC_FEATURE_MASK) == detail::spsc_magic_prefix) {
+            throw std::runtime_error("Shared memory holds a slick::spsc_queue (marker " +
+                to_hex(magic) + "), not a slick::queue");
+        }
         if ((magic & ~HEADER_MAGIC_FEATURE_MASK) != (HEADER_MAGIC & ~HEADER_MAGIC_FEATURE_MASK)) {
             throw std::runtime_error(
                 "Shared memory does not carry a slick-queue layout marker. Expected " +
@@ -1061,20 +997,8 @@ private:
 
         if (open_only) {
             // Opener constructor - open existing only
-            try {
-                shm_ = slick::shm::shared_memory(
-                    shm_name,
-                    slick::shm::open_existing,
-                    slick::shm::access_mode::read_write
-                );
-            } catch (const slick::shm::shared_memory_error& e) {
-                throw std::runtime_error(std::string("Failed to open shared memory: ") + e.what());
-            }
-
+            shm_ = detail::open_shm(shm_name);
             lpvMem_ = shm_.data();
-            if (!lpvMem_) {
-                throw std::runtime_error("Failed to map shared memory");
-            }
 
             auto* base = reinterpret_cast<uint8_t*>(lpvMem_);
             auto* init_state = reinterpret_cast<std::atomic<uint32_t>*>(base + INIT_STATE_OFFSET);
@@ -1119,22 +1043,8 @@ private:
         } else {
             // Creator constructor - create or open
             const size_t total_size = data_offset() + sizeof(T) * size_;
-
-            try {
-                shm_ = slick::shm::shared_memory(
-                    shm_name,
-                    total_size,
-                    slick::shm::open_or_create,
-                    slick::shm::access_mode::read_write
-                );
-            } catch (const slick::shm::shared_memory_error& e) {
-                throw std::runtime_error(std::string("Failed to create/open shared memory: ") + e.what());
-            }
-
+            shm_ = detail::create_shm(shm_name, total_size);
             lpvMem_ = shm_.data();
-            if (!lpvMem_) {
-                throw std::runtime_error("Failed to map shared memory");
-            }
 
             auto* base = reinterpret_cast<uint8_t*>(lpvMem_);
             auto* init_state = reinterpret_cast<std::atomic<uint32_t>*>(base + INIT_STATE_OFFSET);

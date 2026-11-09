@@ -37,7 +37,7 @@ if(NOT GTest_FOUND)
   FetchContent_MakeAvailable(googletest)
 endif()
 
-add_executable(slick-queue-tests tests.cpp shm_tests.cpp)
+add_executable(slick-queue-tests tests.cpp shm_tests.cpp spsc_tests.cpp)
 
 target_link_libraries(slick-queue-tests PRIVATE slick::queue GTest::gtest_main)
 

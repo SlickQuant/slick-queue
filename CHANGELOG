@@ -1,3 +1,20 @@
+# v2.4.0 - 2026-11-08
+
+## New `slick::spsc_queue` (`slick/spsc_queue.hpp`)
+- Lock-free single-producer single-consumer queue in local or shared memory. Lossless: `try_reserve()` returns `invalid_index` when the ring is full and `reserve()` spins until the consumer frees room, pausing between attempts unless `spsc_queue_traits::enable_cpu_relax` is turned off. There is no per-item control slot, and neither side uses CAS or `fetch_add`
+- `read()` returns the next item. `read_last()` returns the newest and drops every older unread one by moving the read cursor to the producer's tail, so its cost doesn't grow with the backlog and the producer does no extra work. `read_last(uint64_t& dropped)` also reports how many unread items it skipped
+- A returned pointer stays valid until the consumer's next read or `release()`. The held item counts against `size()`, so a size-1 queue needs that call after every item
+- `publish()` never moves the tail backwards. Publishing an earlier reservation after a later one is a no-op, since the later publish already exposed it
+- Shm layout: a 384-byte header (tail at 128, head at 256, 128-byte spacing on every platform), then `T[size]`, which needs `alignof(T) <= 128`. Size, element size, marker `'SLS0'` and init state keep `slick::queue`'s offsets. Both cursors live in the segment, so a reattached consumer resumes where the previous one stopped and gets its held item again unless it called `release()`
+
+## slick::queue
+- Attaching to an `spsc_queue` segment now throws "holds a slick::spsc_queue" instead of the generic missing-marker error
+- Shm, init-state and spin helpers moved to `slick/detail/queue_common.hpp` and are shared by both queues. No behaviour or layout change
+
+## Tests
+- Added `spsc_queue` tests: FIFO across wraps, full-ring backpressure, held-slot lifetime and `release()` (including size 1), out-of-order publish, batch reserve across the wrap (local and across two mappings), `read_last()` backlog drop and dropped count, reset (local and shm), concurrent lossless FIFO, a `read_last()`/`read()` stress that checks held items are never torn and every item is returned or counted as dropped exactly once, and shm attach, mismatch, marker, reattach and `remove_shm()` cases
+- The shm test fixture and marker helpers moved to `tests/shm_fixture.hpp`
+
 # v2.3.0 - 2026-10-08
 
 ## Shared-memory segment lifetime
