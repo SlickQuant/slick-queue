@@ -33,6 +33,7 @@
 
 .vs
 .vscode
+.cache
 cmake-build-*
 build
 build-*

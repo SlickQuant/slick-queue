@@ -76,10 +76,10 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free && std::atomic<uint32_t
  * @brief A lock-free single-producer single-consumer queue with optional shared memory.
  *
  * Lossless: try_reserve() reports a full ring instead of overwriting unread items. Exactly
- * one thread or process produces (reserve/publish) and one consumes (read/read_last).
+ * one thread or process produces (reserve/publish) and one consumes (read/read_last/read_at).
  *
- * A pointer returned by read() or read_last() stays valid until the consumer's next
- * read(), read_last() or release(), which hands the slot back to the producer. Capacity
+ * A pointer returned by read(), read_last() or read_at() stays valid until the consumer's
+ * next read call or release(), which hands the slot back to the producer. Capacity
  * is size() items, and that one held item counts against it, so with size() == 1 the
  * producer waits for that call after every item.
  *
@@ -223,7 +223,7 @@ public:
      * item the previous one still held is delivered again. Call release() before detaching
      * to avoid that.
      *
-     * @return The item, valid until the next read()/read_last()/release(), or nullptr if empty.
+     * @return The item, valid until the next read call or release(), or nullptr if empty.
      */
     [[nodiscard]] T* read() noexcept {
         release_held();
@@ -242,11 +242,11 @@ public:
      * O(1) whatever the backlog: the producer's tail already marks the newest item, so this
      * moves the read cursor there instead of walking the skipped slots.
      *
-     * @return The item, valid until the next read()/read_last()/release(), or nullptr if
+     * @return The item, valid until the next read call or release(), or nullptr if
      *         nothing was published since the last read.
      */
     [[nodiscard]] T* read_last() noexcept {
-        uint64_t dropped;  // unused; the compiler drops the store once this is inlined
+        uint64_t dropped;  // unused by this overload; the store is dead once inlined
         return read_last(dropped);
     }
 
@@ -265,14 +265,45 @@ public:
             return nullptr;
         }
         dropped = tail - head_local_ - 1;
-        head_local_ = tail;
-        // Free the skipped backlog now and hold only the returned slot.
-        store_head(tail - 1);
-        return &data_[(tail - 1) & mask_];
+        return take(tail - 1);
     }
 
     /**
-     * @brief Consumer: hand the slot returned by the previous read()/read_last() back
+     * @brief Consumer: item at index, dropping every older unread one
+     *
+     * Moves the read cursor to index in O(1), so the next read() returns index + 1. index
+     * is the value reserve() returned for that item.
+     *
+     * @return The item, valid until the next read call or release(), or nullptr if index
+     *         is not published yet or is behind the read cursor. The cursor stays put when
+     *         it returns nullptr, so an unpublished index can be retried.
+     */
+    [[nodiscard]] T* read_at(uint64_t index) noexcept {
+        uint64_t dropped;  // unused by this overload; the store is dead once inlined
+        return read_at(index, dropped);
+    }
+
+    /**
+     * @brief Consumer: read_at() that also reports what it skipped
+     * @param dropped Set to the number of unread items older than index, which are now
+     *        gone; 0 when nullptr is returned.
+     */
+    [[nodiscard]] T* read_at(uint64_t index, uint64_t& dropped) noexcept {
+        // tail_cache_ was loaded with acquire, so anything below it is already visible.
+        if (index >= tail_cache_) {
+            tail_cache_ = hdr_->tail.load(std::memory_order_acquire);
+        }
+        if (index >= tail_cache_ || index < head_local_) [[unlikely]] {
+            dropped = 0;
+            release_held();
+            return nullptr;
+        }
+        dropped = index - head_local_;
+        return take(index);
+    }
+
+    /**
+     * @brief Consumer: hand the slot returned by the previous read call back
      *
      * No-op when nothing is held. Lets a consumer finish with a pointer without having to
      * call read() again (which would consume an item), and lets it release before going
@@ -316,6 +347,15 @@ private:
         if (head_released_ != head_local_) {
             store_head(head_local_);
         }
+    }
+
+    /// Hand out index: every slot before it goes back to the producer, index stays held.
+    T* take(uint64_t index) noexcept {
+        head_local_ = index + 1;
+        if (head_released_ != index) {
+            store_head(index);
+        }
+        return &data_[index & mask_];
     }
 
     /// Seed both sides' private cursors from the shared ones. A reattached consumer resumes

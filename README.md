@@ -298,13 +298,15 @@ if (i != q.invalid_index) {
 }
 
 // Consumer
-if (int* v = q.read()) { /* next item, valid until the next read()/read_last()/release() */ }
+if (int* v = q.read()) { /* next item, valid until the next read call or release() */ }
 if (int* v = q.read_last()) { /* newest item; every older unread one is dropped */ }
+if (int* v = q.read_at(i)) { /* item at index i; every older unread one is dropped */ }
 ```
 
 - `reserve(n)` reserves `n` separate items. Write item `k` through `q[i + k]`, because a batch may wrap around the end of the ring. Publish in reservation order. Publishing a later batch first also exposes the earlier one, and publishing the earlier one afterwards is a no-op.
-- A pointer from `read()` or `read_last()` stays valid until the consumer's next `read()`, `read_last()` or `release()`. That call hands the slot back to the producer. The held item counts against the `size()` capacity, so with `size() == 1` the producer waits for that call after every item.
+- A pointer from `read()`, `read_last()` or `read_at()` stays valid until the consumer's next read call or `release()`. That call hands the slot back to the producer. The held item counts against the `size()` capacity, so with `size() == 1` the producer waits for that call after every item.
 - `read_last()` loads the producer's tail and moves the read cursor there. Its cost doesn't grow with the backlog, and the producer does no extra work for it. It returns `nullptr` if nothing was published since the last read. `read_last(dropped)` also sets `dropped` to the number of unread items it skipped (0 on `nullptr`).
+- `read_at(index)` moves the read cursor to `index`, the value `reserve()` returned for that item, so the next `read()` gets `index + 1`. It costs O(1) like `read_last()`. If `index` isn't published yet, or is behind the cursor, it returns `nullptr` and leaves the cursor alone so you can retry. `read_at(index, dropped)` reports the skipped count the same way.
 - In shared memory both cursors live in the segment. A consumer that reattaches resumes where the previous one stopped, and gets the item that one was holding again. Call `release()` before detaching to avoid that.
 - The second template parameter takes a `slick::spsc_queue_traits`. Its one knob is `enable_cpu_relax` (default `true`), which pauses between attempts while `reserve()` waits for room.
 

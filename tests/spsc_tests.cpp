@@ -281,6 +281,83 @@ TEST(SpscQueueTests, ReadLastReportsDropped) {
   EXPECT_EQ(dropped, 1u);  // 8
 }
 
+TEST(SpscQueueTests, ReadAtSkipsToIndex) {
+  int_queue q(8);
+  for (int i = 1; i <= 5; ++i) {
+    push(q, i);  // index i - 1
+  }
+  uint64_t dropped = 99;
+  EXPECT_EQ(value_of(q.read_at(2, dropped)), 3);
+  EXPECT_EQ(dropped, 2u);  // 1, 2
+  EXPECT_EQ(value_of(q.read()), 4);
+  EXPECT_EQ(value_of(q.read_at(4, dropped)), 5);
+  EXPECT_EQ(dropped, 0u);
+  EXPECT_EQ(q.read(), nullptr);
+}
+
+TEST(SpscQueueTests, ReadAtFreesSkippedSlotsImmediately) {
+  int_queue q(4);
+  for (int i = 0; i < 4; ++i) {
+    push(q, i);
+  }
+  EXPECT_EQ(q.try_reserve(), kInvalid);
+
+  // Slots 0 and 1 go back to the producer right away; 2 is held, 3 is unread.
+  EXPECT_EQ(value_of(q.read_at(2)), 2);
+  EXPECT_EQ(q.try_reserve(2), 4u);
+  EXPECT_EQ(q.try_reserve(), kInvalid);
+}
+
+TEST(SpscQueueTests, ReadAtUnpublishedReturnsNullAndKeepsCursor) {
+  int_queue q(8);
+  push(q, 0);
+  push(q, 1);
+  uint64_t dropped = 99;
+  EXPECT_EQ(q.read_at(3, dropped), nullptr);
+  EXPECT_EQ(dropped, 0u);
+  EXPECT_EQ(q.read_at(kInvalid), nullptr);
+  EXPECT_EQ(value_of(q.read()), 0);
+
+  push(q, 2);
+  push(q, 3);
+  EXPECT_EQ(value_of(q.read_at(3, dropped)), 3);
+  EXPECT_EQ(dropped, 2u);  // 1, 2
+  EXPECT_EQ(q.read(), nullptr);
+}
+
+TEST(SpscQueueTests, ReadAtBehindCursorReturnsNullAndReleasesHeldSlot) {
+  int_queue q(4);
+  for (int i = 0; i < 4; ++i) {
+    push(q, i);
+  }
+  for (int i = 0; i < 3; ++i) {
+    EXPECT_EQ(value_of(q.read()), i);
+  }
+  EXPECT_EQ(q.try_reserve(3), kInvalid);  // slot of 2 is still held
+
+  // A slot behind the cursor may already belong to the producer, so it is refused, and the
+  // held one is handed back like any other read call would.
+  uint64_t dropped = 99;
+  EXPECT_EQ(q.read_at(1, dropped), nullptr);
+  EXPECT_EQ(dropped, 0u);
+  EXPECT_EQ(q.read_at(2), nullptr);
+  EXPECT_EQ(q.try_reserve(3), 4u);
+  EXPECT_EQ(value_of(q.read()), 3);
+}
+
+TEST(SpscQueueTests, ReadAtCursorActsAsRead) {
+  int_queue q(4);
+  push(q, 10);
+  push(q, 11);
+  EXPECT_EQ(value_of(q.read()), 10);
+  uint64_t dropped = 99;
+  const int* p = q.read_at(1, dropped);
+  EXPECT_EQ(p, q[1]);
+  EXPECT_EQ(value_of(p), 11);
+  EXPECT_EQ(dropped, 0u);
+  EXPECT_EQ(q.read(), nullptr);
+}
+
 TEST(SpscQueueTests, ResetEmptiesQueue) {
   int_queue q(4);
   push(q, 1);
@@ -316,7 +393,8 @@ TEST(SpscQueueTests, ConcurrentLosslessFifo) {
 TEST(SpscQueueTests, ConcurrentReadLastNeverTornOrStale) {
   // The producer may not overwrite a slot the consumer still holds, so a held item must
   // stay intact while the producer runs. Every value is either returned or counted by
-  // read_last's dropped, exactly once.
+  // read_last's or read_at's dropped, exactly once. Each value is its own index, so
+  // read_at must return exactly the item it was asked for.
   struct item {
     uint64_t a;
     uint64_t b;
@@ -336,10 +414,15 @@ TEST(SpscQueueTests, ConcurrentReadLastNeverTornOrStale) {
   uint64_t next = 0;  // oldest value neither returned nor dropped yet
   for (uint64_t call = 0; next < kCount; ++call) {
     uint64_t dropped = 0;
+    uint64_t at = kCount;  // index asked of read_at, kCount for the other calls
     const item* p = nullptr;
     if (call % 3 == 0) {
       dropped = kCount;  // must be overwritten
       p = q.read_last(dropped);
+    } else if (call % 3 == 1) {
+      at = next + (call / 3) % 4;  // the read cursor is always at next
+      dropped = kCount;
+      p = q.read_at(at, dropped);
     } else {
       p = q.read();
     }
@@ -353,6 +436,7 @@ TEST(SpscQueueTests, ConcurrentReadLastNeverTornOrStale) {
     }
     torn += (first.b != ~first.a) || (p->a != first.a) || (p->b != first.b);
     miscounted += first.a != next + dropped;
+    miscounted += at != kCount && first.a != at;
     next = first.a + 1;
   }
   writer.join();

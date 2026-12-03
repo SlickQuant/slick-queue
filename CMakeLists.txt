@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.10)
 
 project(slick-queue
-        VERSION 2.4.0
+        VERSION 2.5.0
         DESCRIPTION "C++ lock-free MPMC and SPSC queues"
         LANGUAGES CXX)
 

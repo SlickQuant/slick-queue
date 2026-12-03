@@ -1,3 +1,12 @@
+# v2.5.0 - 2026-12-03
+
+## slick::spsc_queue
+- New `read_at(index)` returns the item at `index` and drops every older unread one. It moves the read cursor there in O(1), like `read_last()`, and hands the skipped slots back to the producer right away. An index that isn't published yet, or one behind the cursor, gets `nullptr` and leaves the cursor alone, so you can retry. `read_at(index, dropped)` also reports the skipped count
+- `read_last()` shares the cursor jump with `read_at()` now and skips a redundant head store when it hands out the next unread item. No behaviour change
+
+## Tests
+- Added `read_at()` tests: skipping to an index, freeing the skipped slots, an unpublished index, an index behind the cursor, and reading at the cursor. The concurrent `read_last()` stress test mixes in `read_at()` as well
+
 # v2.4.0 - 2026-11-08
 
 ## New `slick::spsc_queue` (`slick/spsc_queue.hpp`)
